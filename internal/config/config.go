@@ -3,11 +3,12 @@ package config
 
 // Config holds the complete application configuration.
 type Account struct {
-	ID       string `json:"id"`
-	Name     string `json:"name,omitempty"`
-	APIKey   string `json:"api_key"`
-	Model    string `json:"model,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	APIKey      string `json:"api_key"`
+	UsageAPIKey string `json:"usage_api_key,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
 }
 
 type Config struct {
