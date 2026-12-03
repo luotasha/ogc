@@ -44,7 +44,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 
 	upstreamClient := client.NewClient(cfg.Upstream, cfg.APIKey)
 	modelRouter := router.NewModelRouter(cfg)
-	fallbackHandler := router.NewFallbackHandler(logger, 3, 30*time.Second)
+	fallbackHandler := router.NewFallbackHandler(logger, 5, 5*time.Second)
 
 	// Create handlers.
 	messagesHandler := handlers.NewMessagesHandler(

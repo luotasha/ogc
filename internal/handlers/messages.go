@@ -228,9 +228,7 @@ func (h *MessagesHandler) handleStreaming(
 	modelChain []config.ModelConfig,
 	rawBody json.RawMessage,
 ) {
-	// Each fallback attempt needs its own context with timeout.
-	// Don't share r.Context() across fallbacks - when Claude Code retries,
-	// the original context gets canceled and kills all fallbacks.
+	// Cancel upstream work when the downstream client disconnects.
 	clientCtx := r.Context()
 
 	rw := &responseWriter{ResponseWriter: w}
@@ -284,9 +282,7 @@ func (h *MessagesHandler) handleStreaming(
 
 		h.logger.Info("attempting streaming model", "model", model.ModelID)
 
-		// Create a fresh context with timeout for THIS attempt only.
-		// Don't use r.Context() directly - it gets canceled when Claude Code retries.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(clientCtx, 2*time.Minute)
 
 		if model.Provider == "anthropic" {
 			// For MiniMax models, send raw Anthropic request to Anthropic endpoint
@@ -298,11 +294,13 @@ func (h *MessagesHandler) handleStreaming(
 					return
 				}
 				h.logger.Warn("anthropic streaming failed", "model", model.ModelID, "error", err)
-				continue
+				lastUpstreamErr = err
+				break
 			}
 			cancel()
 			latency := time.Since(streamStart)
 			h.metrics.RecordSuccess(model.ModelID, latency)
+			h.fallbackHandler.ObserveStreamingSuccess(model.ModelID)
 			h.logger.Info("streaming completed", "model", model.ModelID, "latency", latency)
 			return
 		}
@@ -343,13 +341,15 @@ func (h *MessagesHandler) handleStreaming(
 				return
 			}
 			h.logger.Warn("stream proxy failed", "model", model.ModelID, "error", err)
-			continue
+			lastUpstreamErr = err
+			break
 		}
 
 		streamBody.Close()
 		cancel()
 		latency := time.Since(streamStart)
 		h.metrics.RecordSuccess(model.ModelID, latency)
+		h.fallbackHandler.ObserveStreamingSuccess(model.ModelID)
 		h.logger.Info("streaming completed", "model", model.ModelID, "latency", latency)
 		return
 	}

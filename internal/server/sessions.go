@@ -76,7 +76,7 @@ func newSessionRouter(cfg *config.Config, counter *token.Counter, m *metrics.Met
 func (s *sessionRouter) addRuntimeAccount(a config.Account) {
 	c := *s.cfg
 	c.APIKey = a.APIKey
-	fb := router.NewFallbackHandler(s.logger, 3, 30*time.Second)
+	fb := router.NewFallbackHandler(s.logger, 5, 5*time.Second)
 	s.breakers[a.ID] = fb
 	h := handlers.NewMessagesHandler(&c, client.NewClient(c.Upstream, a.APIKey), router.NewModelRouter(&c), fb, s.counter, s.metrics)
 	s.handlers[a.ID] = http.HandlerFunc(h.HandleMessages)

@@ -1,15 +1,82 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+type retryTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f retryTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRetryBeforeHeaders(t *testing.T) {
+	target, _ := url.Parse("https://example.invalid")
+	calls := 0
+	p := &proxy{target: target, client: &http.Client{Transport: retryTransportFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != "payload" {
+			t.Fatalf("lost request body: %s", b)
+		}
+		if calls < 3 {
+			return nil, io.EOF
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+	})}}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	resp, err := p.requestUpstream(r, target.String(), []byte("payload"), []time.Duration{0, 0})
+	if err != nil || calls != 3 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	resp.Body.Close()
+}
+
+func TestRetryStopsOnCancellation(t *testing.T) {
+	target, _ := url.Parse("https://example.invalid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	p := &proxy{target: target, client: &http.Client{Transport: retryTransportFunc(func(r *http.Request) (*http.Response, error) { calls++; cancel(); return nil, io.EOF })}}
+	r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+	_, err := p.requestUpstream(r, target.String(), nil, []time.Duration{time.Second, time.Second})
+	if err == nil || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestUpstreamTransportUsesHTTP1(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("unexpected upstream protocol: %s", r.Proto)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	transport := upstreamTransport()
+	defer transport.CloseIdleConnections()
+	transport.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	client := &http.Client{Transport: transport}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 1 {
+		t.Fatalf("expected HTTP/1.1, got %s", resp.Proto)
+	}
+}
 
 func TestCaptureAndPatchNonStreaming(t *testing.T) {
 	p := testProxy(t)

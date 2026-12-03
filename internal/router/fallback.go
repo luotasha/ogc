@@ -5,12 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/xynogen/ogc/internal/client"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/xynogen/ogc/internal/client"
 	"github.com/xynogen/ogc/internal/config"
 )
 
@@ -27,13 +27,18 @@ const (
 type CircuitBreaker struct {
 	mu               sync.Mutex
 	state            CircuitState
-	failureCount     int
-	successCount     int
+	outcomes         []circuitOutcome
 	lastFailureTime  time.Time
 	threshold        int           // failures before opening circuit
 	recoveryTimeout  time.Duration // how long to wait before half-open
 	halfOpenMaxCalls int           // max test calls in half-open state
 	halfOpenCalls    int
+	cooldown         time.Duration
+}
+
+type circuitOutcome struct {
+	at     time.Time
+	failed bool
 }
 
 // NewCircuitBreaker creates a circuit breaker with default thresholds.
@@ -42,7 +47,8 @@ func NewCircuitBreaker(threshold int, recoveryTimeout time.Duration) *CircuitBre
 		state:            CircuitClosed,
 		threshold:        threshold,
 		recoveryTimeout:  recoveryTimeout,
-		halfOpenMaxCalls: 3,
+		halfOpenMaxCalls: 1,
+		cooldown:         recoveryTimeout,
 	}
 }
 
@@ -56,7 +62,7 @@ func (cb *CircuitBreaker) AllowRequest() bool {
 		return true
 	case CircuitOpen:
 		// Check if recovery timeout has elapsed
-		if time.Since(cb.lastFailureTime) > cb.recoveryTimeout {
+		if time.Since(cb.lastFailureTime) >= cb.cooldown {
 			cb.state = CircuitHalfOpen
 			cb.halfOpenCalls = 1
 			return true
@@ -77,17 +83,13 @@ func (cb *CircuitBreaker) RecordSuccess() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
-	switch cb.state {
-	case CircuitHalfOpen:
-		cb.successCount++
-		if cb.successCount >= cb.halfOpenMaxCalls {
-			cb.state = CircuitClosed
-			cb.failureCount = 0
-			cb.successCount = 0
-		}
-	case CircuitClosed:
-		cb.failureCount = 0
+	if cb.state != CircuitClosed {
+		cb.state = CircuitClosed
+		cb.outcomes = nil
+		cb.halfOpenCalls = 0
+		cb.cooldown = cb.recoveryTimeout
 	}
+	cb.addOutcomeLocked(false)
 }
 
 // RecordFailure records a failed call.
@@ -95,16 +97,61 @@ func (cb *CircuitBreaker) RecordFailure() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
-	cb.lastFailureTime = time.Now()
-	cb.failureCount++
-
 	switch cb.state {
 	case CircuitHalfOpen:
 		cb.state = CircuitOpen
-		cb.successCount = 0
+		cb.halfOpenCalls = 0
+		cb.cooldown = min(30*time.Second, cb.cooldown*2)
+		cb.lastFailureTime = time.Now()
 	case CircuitClosed:
-		if cb.failureCount >= cb.threshold {
+		cb.addOutcomeLocked(true)
+		failures := 0
+		for _, o := range cb.outcomes {
+			if o.failed {
+				failures++
+			}
+		}
+		if failures >= cb.threshold && failures*5 > len(cb.outcomes)*4 {
 			cb.state = CircuitOpen
+			cb.lastFailureTime = time.Now()
+		}
+	}
+}
+
+func (cb *CircuitBreaker) addOutcomeLocked(failed bool) {
+	now := time.Now()
+	i := 0
+	for i < len(cb.outcomes) && now.Sub(cb.outcomes[i].at) > 10*time.Second {
+		i++
+	}
+	cb.outcomes = append(cb.outcomes[i:], circuitOutcome{now, failed})
+	if len(cb.outcomes) > 4096 {
+		cb.outcomes = cb.outcomes[len(cb.outcomes)-4096:]
+	}
+}
+
+// Wait briefly for a recovering circuit without blocking a canceled caller.
+func (cb *CircuitBreaker) Wait(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if cb.AllowRequest() {
+		return true
+	}
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		case <-ticker.C:
+			if cb.AllowRequest() {
+				return true
+			}
 		}
 	}
 }
@@ -149,10 +196,10 @@ func NewFallbackHandler(logger *slog.Logger, cbThreshold int, cbTimeout time.Dur
 		logger = slog.Default()
 	}
 	if cbThreshold <= 0 {
-		cbThreshold = 3
+		cbThreshold = 5
 	}
 	if cbTimeout <= 0 {
-		cbTimeout = 30 * time.Second
+		cbTimeout = 5 * time.Second
 	}
 
 	return &FallbackHandler{
@@ -196,7 +243,7 @@ func (h *FallbackHandler) ExecuteWithFallback(
 		cb := h.getCircuitBreaker(model.ModelID)
 
 		// Skip models with open circuit breakers
-		if !cb.AllowRequest() {
+		if !cb.Wait(ctx) {
 			h.logger.Info("circuit breaker open, skipping model",
 				"model", model.ModelID,
 				"attempt", i+1,
@@ -251,6 +298,12 @@ func (h *FallbackHandler) ExecuteWithFallback(
 		Attempted:   totalModels,
 		TotalModels: totalModels,
 	}, nil, fmt.Errorf("all models failed (%d configured): %w", totalModels, lastError(lastErr))
+}
+
+// ObserveStreamingSuccess lets a live successful streaming request immediately
+// restore a model circuit, including when concurrent non-streaming calls failed.
+func (h *FallbackHandler) ObserveStreamingSuccess(modelID string) {
+	h.getCircuitBreaker(modelID).RecordSuccess()
 }
 
 // GetFallbackChain returns the fallback chain for a given primary model.

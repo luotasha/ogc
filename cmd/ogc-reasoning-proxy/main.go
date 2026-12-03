@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -301,14 +305,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	u := *p.target
 	u.Path = strings.TrimRight(p.target.Path, "/") + r.URL.Path
 	u.RawQuery = r.URL.RawQuery
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), bytes.NewReader(patched))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	copyHeaders(upstreamReq.Header, r.Header)
-	upstreamReq.Host = p.target.Host
-	resp, err := p.client.Do(upstreamReq)
+	resp, err := p.requestUpstream(r, u.String(), patched, []time.Duration{time.Second, 3 * time.Second})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -326,6 +323,55 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.captureResponse(b)
 		_, _ = w.Write(b)
 	}
+}
+
+// Retry only transport failures before response headers arrive. Never replay
+// a partially delivered response, and stop immediately on client cancellation.
+func (p *proxy) requestUpstream(r *http.Request, endpoint string, body []byte, delays []time.Duration) (*http.Response, error) {
+	ctx := r.Context()
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, r.Method, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		copyHeaders(req.Header, r.Header)
+		req.Host = p.target.Host
+		resp, err := p.client.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, err
+		}
+		if attempt >= len(delays) || r.Context().Err() != nil || !retryableTransportError(err) {
+			return nil, err
+		}
+		p.client.CloseIdleConnections()
+		delay := delays[attempt] + time.Duration(rand.Int63n(int64(250*time.Millisecond)))
+		log.Printf("upstream transport retry %d: %v (delay %s)", attempt+1, err, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func retryableTransportError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var nerr net.Error
+	return (errors.As(err, &nerr) && nerr.Timeout()) || strings.Contains(err.Error(), "PROTOCOL_ERROR")
 }
 
 func (p *proxy) patchRequest(body []byte) ([]byte, int) {
@@ -413,7 +459,9 @@ func (p *proxy) forwardStream(w http.ResponseWriter, body io.Reader) {
 			// the follow-up request a happens-before relationship with the cache.
 			// Later ID fragments update the entry again under the complete ID.
 			p.cache.put(toolCalls.ids(), reasoning.String())
-			_, _ = io.WriteString(w, line)
+			if _, writeErr := io.WriteString(w, line); writeErr != nil {
+				return
+			}
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -558,6 +606,26 @@ func isHopHeader(k string) bool {
 	return false
 }
 
+// Keep upstream requests on independent HTTP/1.1 connections. A failure in
+// a shared HTTP/2 connection can otherwise abort several simultaneous sessions.
+func upstreamTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	t.Protocols = protocols
+	t.ForceAttemptHTTP2 = false
+	// DefaultTransport can retain the HTTP/2 ALPN configuration when cloned.
+	// Explicitly restrict the TLS handshake as well as the HTTP parser.
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{}
+	}
+	t.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	t.MaxIdleConnsPerHost = 16
+	t.TLSHandshakeTimeout = 20 * time.Second
+	return t
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:3460", "listen address")
 	targetRaw := flag.String("target", "https://opencode.ai/zen/go", "upstream URL prefix")
@@ -578,10 +646,10 @@ func main() {
 	defer cache.close()
 	p := &proxy{
 		target: target,
-		client: &http.Client{Timeout: 5 * time.Minute},
+		client: &http.Client{Timeout: 5 * time.Minute, Transport: upstreamTransport()},
 		cache:  cache,
 	}
-	log.Printf("reasoning compatibility proxy listening on %s -> %s", *listen, target)
+	log.Printf("reasoning compatibility proxy listening on %s -> %s (upstream HTTP/1.1)", *listen, target)
 	server := &http.Server{Addr: *listen, Handler: p}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()

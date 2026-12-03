@@ -74,3 +74,29 @@ func TestNeutralProbeReleasesCapacity(t *testing.T) {
 		cb.RecordNeutral()
 	}
 }
+
+func TestRollingFailureRateAndImmediateRecovery(t *testing.T) {
+	cb := NewCircuitBreaker(5, time.Millisecond)
+	for i := 0; i < 5; i++ {
+		cb.RecordSuccess()
+		cb.RecordFailure()
+	}
+	if cb.State() != CircuitClosed {
+		t.Fatal("mixed successful traffic must not trip circuit")
+	}
+	cb = NewCircuitBreaker(5, time.Millisecond)
+	for i := 0; i < 5; i++ {
+		cb.RecordFailure()
+	}
+	if cb.State() != CircuitOpen {
+		t.Fatal("outage must open circuit")
+	}
+	time.Sleep(2 * time.Millisecond)
+	if !cb.AllowRequest() || cb.AllowRequest() {
+		t.Fatal("only one recovery probe allowed")
+	}
+	cb.RecordSuccess()
+	if cb.State() != CircuitClosed || !cb.AllowRequest() {
+		t.Fatal("successful probe must immediately recover")
+	}
+}
